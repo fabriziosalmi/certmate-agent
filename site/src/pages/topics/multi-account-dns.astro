@@ -22,9 +22,10 @@ import Topic from "../../layouts/Topic.astro";
 <h2>The config shape</h2>
 
 <p>
-  The DNS section of CertMate's settings is a two-level dict: provider
-  → account id → credentials. A typical configuration looks like
-  this:
+  The DNS section of CertMate's settings has one block per provider, and
+  each provider keeps its accounts under <code>accounts</code>, by account
+  id. A typical configuration looks like this (the API shows every secret
+  as <code>********</code>):
 </p>
 
 <pre><code>{`{
@@ -35,21 +36,25 @@ import Topic from "../../layouts/Topic.astro";
   },
   "dns_providers": {
     "cloudflare": {
-      "production": {
-        "name": "Production Environment",
-        "api_token": "***masked***"
-      },
-      "staging": {
-        "name": "Staging Environment",
-        "api_token": "***masked***"
+      "accounts": {
+        "production": {
+          "name": "Production Environment",
+          "api_token": "********"
+        },
+        "staging": {
+          "name": "Staging Environment",
+          "api_token": "********"
+        }
       }
     },
     "route53": {
-      "main-aws": {
-        "name": "Main AWS Account",
-        "access_key_id": "***masked***",
-        "secret_access_key": "***masked***",
-        "region": "us-east-1"
+      "accounts": {
+        "main-aws": {
+          "name": "Main AWS Account",
+          "access_key_id": "********",
+          "secret_access_key": "********",
+          "region": "us-east-1"
+        }
       }
     }
   }
@@ -59,14 +64,16 @@ import Topic from "../../layouts/Topic.astro";
   <code>default_accounts</code> tells CertMate which account to use
   when a certificate request specifies a provider but not a specific
   account. Override it per certificate by passing
-  <code>dns_account_id</code> alongside <code>dns_provider</code>.
+  <code>account_id</code> alongside <code>dns_provider</code>.
 </p>
 
 <h2>Adding and managing accounts via API</h2>
 
 <p>
-  All four CRUD operations are available on
-  <code>/api/dns/&lt;provider&gt;/accounts</code>:
+  Listing and creating are on
+  <code>/api/dns/&lt;provider&gt;/accounts</code>, updating and deleting on{" "}
+  <code>/api/dns/&lt;provider&gt;/accounts/&lt;account_id&gt;</code>. All need
+  the admin role:
 </p>
 
 <pre><code>{`# Add a new Cloudflare account
@@ -74,9 +81,8 @@ curl -X POST http://localhost:8000/api/dns/cloudflare/accounts \\
   -H "Authorization: Bearer $TOKEN" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "account_id": "staging",
-    "name": "Staging Cloudflare",
-    "credentials": { "api_token": "..." }
+    "name": "staging",
+    "config": { "name": "Staging Cloudflare", "api_token": "..." }
   }'
 
 # List all accounts for a provider
@@ -87,7 +93,7 @@ curl http://localhost:8000/api/dns/cloudflare/accounts \\
 curl -X PUT http://localhost:8000/api/dns/cloudflare/accounts/staging \\
   -H "Authorization: Bearer $TOKEN" \\
   -H "Content-Type: application/json" \\
-  -d '{ "credentials": { "api_token": "new-token-here" } }'
+  -d '{ "api_token": "new-token-here" }'
 
 # Set staging as the default for Cloudflare — same PUT, with the flag
 curl -X PUT http://localhost:8000/api/dns/cloudflare/accounts/staging \\
@@ -112,13 +118,13 @@ curl -X DELETE http://localhost:8000/api/dns/cloudflare/accounts/staging \\
   -d '{
     "domain": "ephemeral-test.staging.example.com",
     "dns_provider": "cloudflare",
-    "dns_account_id": "staging"
+    "account_id": "staging"
   }'`}</code></pre>
 
 <p>
   The certificate metadata stores the pin, so future renewals run
-  through the same account automatically. The audit log records the
-  account id with every issuance and renewal.
+  through the same account automatically. Read it back from{" "}
+  <code>GET /api/certificates/&lt;domain&gt;</code>.
 </p>
 
 <h2>Use cases that pay for the complexity</h2>
@@ -139,9 +145,10 @@ curl -X DELETE http://localhost:8000/api/dns/cloudflare/accounts/staging \\
   If you operate CertMate as a service for multiple internal teams
   and each team owns its own DNS zone, each team's credentials go in
   as a separate account. Combined with CertMate's
-  <code>allowed_domains</code>-scoped API keys (v2.5.5+), team A's
-  API token can only issue certificates against domains in team A's
-  Cloudflare account.
+  <code>allowed_domains</code>-scoped API keys (v2.4.12+), team A's
+  key can only request names in its own domains. The key is not tied to a
+  DNS account, so a team that must not use another team's credentials
+  needs an instance or a zone of its own.
 </p>
 
 <h3>Disaster recovery</h3>
@@ -150,25 +157,13 @@ curl -X DELETE http://localhost:8000/api/dns/cloudflare/accounts/staging \\
   Keep a DR account in a second provider (Route53 + Cloudflare, say)
   for the same zone. If your primary provider has an outage that
   affects DNS API availability, you re-pin the affected certificates
-  to the DR account by hitting{" "}
-  <code>/api/certificates/&lt;domain&gt;</code> with a PATCH and
-  CertMate's next renewal cycle uses the new path. This requires the
+  to the DR account with{" "}
+  <code>PATCH /api/certificates/&lt;domain&gt;</code>, sending both{" "}
+  <code>dns_provider</code> and <code>account_id</code>, and CertMate's
+  next renewal uses the new path. This requires the
   zone to be already loaded on both providers (multi-master DNS); see
   <a href="/topics/cname-delegation/">CNAME delegation</a> for a way
   to side-step the multi-master complexity entirely.
-</p>
-
-<h3>Blast-radius shrinking</h3>
-
-<p>
-  Even with one provider and one zone, two accounts is sometimes the
-  right answer. Account A's token has{" "}
-  <em>Zone:DNS:Edit</em> on the apex zone for cert-renewal traffic;
-  account B's token has the same scope but is held by a separate
-  process that never invokes CertMate. If account A's token leaks
-  (CertMate compromise), the attacker can modify DNS records — but
-  account B's records remain unaffected, giving you a clean baseline
-  to compare against during incident response.
 </p>
 
 <h2>Backward compatibility</h2>
@@ -179,7 +174,7 @@ curl -X DELETE http://localhost:8000/api/dns/cloudflare/accounts/staging \\
   credentials under an auto-generated{" "}
   <code>account_id="default"</code> and sets it as the provider's
   default. No downtime, no manual migration step. New requests that
-  don't specify <code>dns_account_id</code> route to "default" and
+  don't specify <code>account_id</code> route to "default" and
   keep working.
 </p>
 
@@ -191,14 +186,13 @@ curl -X DELETE http://localhost:8000/api/dns/cloudflare/accounts/staging \\
     CertMate doesn't auto-retry against account B — that's a routing
     decision, not a credential-store decision, and the right place to
     solve it is at the request layer (a wrapper that retries with a
-    different <code>dns_account_id</code>) or at the DNS layer
+    different <code>account_id</code>) or at the DNS layer
     (CNAME delegation).
   </li>
   <li>
     <strong>No per-account rate limit tracking.</strong> If you hit a
     DNS provider's API rate limit on one account, switching to another
-    account doesn't help — you've hit the cap. CertMate's per-provider
-    propagation timings are tuned conservatively to avoid this.
+    account doesn't help — you've hit the cap.
   </li>
   <li>
     <strong>No credential rotation scheduling.</strong> CertMate

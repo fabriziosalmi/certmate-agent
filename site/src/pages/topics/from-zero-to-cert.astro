@@ -55,18 +55,20 @@ import Topic from "../../layouts/Topic.astro";
 
 <pre><code>{`mkdir certmate && cd certmate
 
-# Pull the docker-compose example
-curl -fsSL https://raw.githubusercontent.com/fabriziosalmi/certmate/main/docker-compose.yml \\
+# Pull the compose file that runs the published image
+curl -fsSL https://raw.githubusercontent.com/fabriziosalmi/certmate/main/deploy/docker-compose.yml \\
   -o docker-compose.yml
 
 # Generate a long random bearer token CertMate will accept for its
-# own REST API. Save this — you'll use it below.
+# own REST API. Save this — you'll use it below. The compose file
+# requires SECRET_KEY too, and Let's Encrypt asks for a contact.
 openssl rand -hex 32 > api-bearer-token
-echo "API_BEARER_TOKEN=$(cat api-bearer-token)" > .env
+printf 'API_BEARER_TOKEN=%s\\nSECRET_KEY=%s\\nLETSENCRYPT_EMAIL=%s\\n' \\
+  "$(cat api-bearer-token)" "$(openssl rand -hex 32)" "you@example.com" > .env
 
 # Boot
 docker compose up -d
-docker compose logs -f certmate    # wait for "Listening on 0.0.0.0:8000"`}</code></pre>
+docker compose logs -f certmate    # wait for "Listening at: http://0.0.0.0:8000"`}</code></pre>
 
 <p>
   CertMate is now serving on <code>http://localhost:8000</code>. In
@@ -78,7 +80,7 @@ docker compose logs -f certmate    # wait for "Listening on 0.0.0.0:8000"`}</cod
 
 <p>
   Two ways to do this: the web UI at <code>http://localhost:8000</code>
-  → <em>Settings → DNS Providers</em>, or the REST API. We'll use the
+  → <em>Settings → DNS</em>, or the REST API. We'll use the
   REST API because that's what you'll script against later.
 </p>
 
@@ -88,17 +90,18 @@ curl -X POST http://localhost:8000/api/dns/cloudflare/accounts \\
   -H "Authorization: Bearer $TOKEN" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "account_id": "production",
-    "name": "Production Cloudflare",
-    "credentials": {
+    "name": "production",
+    "config": {
+      "name": "Production Cloudflare",
       "api_token": "PASTE_YOUR_CLOUDFLARE_TOKEN_HERE"
     }
   }'`}</code></pre>
 
 <p>
-  The response is <code>201</code> with the account metadata. The
-  Cloudflare token is now stored on disk under the CertMate data
-  volume, mode 600, accessible only by the certmate process user.
+  The response is <code>200</code> with{" "}
+  <code>{`{"success": true, "message": "Account created", "id": "production"}`}</code>.
+  Ask <code>GET /api/dns/cloudflare/accounts</code> and check that it says{" "}
+  <code>"configured": true</code>: an account without a token is created too.
 </p>
 
 <h2>4. Issue the certificate</h2>
@@ -122,14 +125,14 @@ curl -X POST http://localhost:8000/api/dns/cloudflare/accounts \\
   This kicks off the DNS-01 dance described in
   <a href="/topics/dns-01-explained/">that other page</a>. CertMate
   writes a TXT record at{" "}
-  <code>_acme-challenge.example.com</code>, waits for propagation
-  (Cloudflare is fast — usually 5-10 seconds), tells Let's Encrypt
+  <code>_acme-challenge.example.com</code>, waits for propagation (20
+  seconds by default for Cloudflare), tells Let's Encrypt
   to validate, retrieves the certificate, and cleans up the TXT
-  record. End-to-end, around 30-90 seconds for a first issuance.
+  record.
 </p>
 
 <p>
-  The response when it finishes:
+  The response when it finishes is a 201:
 </p>
 
 <pre><code>{`{
@@ -137,14 +140,17 @@ curl -X POST http://localhost:8000/api/dns/cloudflare/accounts \\
   "domain": "example.com",
   "dns_provider": "cloudflare",
   "ca_provider": "letsencrypt",
+  "ip_address": null,
+  "host": "example.com",
   "duration": 47.2
 }`}</code></pre>
 
 <p>
-  On an instance with asynchronous issuance enabled the same call returns
-  <strong>202</strong> with a <code>job_id</code> instead; poll it at{" "}
-  <code>GET /api/certificates/jobs</code>. Either way the expiry and SAN list
-  come from a follow-up read of the certificate, not from this response.
+  Add <code>"async": true</code> to the body (or <code>?async=1</code>) and
+  the call returns <strong>202</strong> with a <code>job_id</code> instead;
+  poll it at <code>GET /api/certificates/jobs/&lt;job_id&gt;</code>. Either way
+  the expiry and SAN list come from a follow-up read of the certificate, not
+  from this response.
 </p>
 
 <h2>5. Verify the certificate</h2>
@@ -167,11 +173,13 @@ openssl x509 -in fullchain.pem -noout -enddate`}</code></pre>
 
 <p>
   Auto-renewal is on unless you turn it off &mdash; there was nothing to set at
-  creation. CertMate's scheduler runs once a day at 02:00, picks up any
-  certificate inside the global <code>renewal_threshold_days</code> window (30
-  by default), runs the DNS-01 exchange again with the same SAN list, and
-  atomically swaps the files on disk. To turn it off for one certificate:{" "}
-  <code>POST /api/certificates/&lt;domain&gt;/auto-renew</code>.
+  creation. CertMate's scheduler runs once a day, between 02:00 and 03:00
+  UTC, picks up any certificate that is due (30 days before expiry by
+  default), runs the DNS-01 exchange again with the same SAN list, and swaps
+  each file with an atomic rename. To turn it off for one certificate:{" "}
+  <code>PUT /api/certificates/&lt;domain&gt;/auto-renew</code> with{" "}
+  <code>{`{"enabled": false}`}</code> and{" "}
+  <code>Content-Type: application/json</code>.
 </p>
 
 <p>
@@ -184,42 +192,42 @@ openssl x509 -in fullchain.pem -noout -enddate`}</code></pre>
 
 # {
 #   "auto_renew": true,
-#   "days_until_expiry": 90
+#   "days_until_expiry": 89
 # }
 #
 # renewal_threshold_days is not on the certificate record - it is a
-# single global setting, readable from GET /api/settings.`}</code></pre>
+# single global setting, readable from GET /api/web/settings.`}</code></pre>
 
 <h2>7. (Optional but recommended) Wire a deploy hook</h2>
 
 <p>
-  A certificate that nobody reads doesn't help. The minimal global
-  hook reloads nginx after every renewal:
+  A certificate that nobody reads doesn't help. A hook is a command that
+  runs inside the CertMate container after a certificate is created or
+  renewed. The image has bash and curl and no nginx, so the minimal global
+  hook tells your server to reload:
 </p>
 
 <pre><code>{`curl -X POST http://localhost:8000/api/deploy/config \\
   -H "Authorization: Bearer $TOKEN" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "deploy_hooks": {
-      "enabled": true,
-      "global_hooks": [
-        {
-          "id": "nginx-reload",
-          "name": "Reload nginx after cert change",
-          "command": "/usr/sbin/nginx -s reload",
-          "enabled": true,
-          "timeout": 30,
-          "on_events": ["created", "renewed"]
-        }
-      ],
-      "domain_hooks": {}
-    }
+    "enabled": true,
+    "global_hooks": [
+      {
+        "id": "reload-server",
+        "name": "Tell the web server to reload",
+        "command": "curl -fsS -X POST https://your-host/reload-hook",
+        "enabled": true,
+        "timeout": 30,
+        "on_events": ["created", "renewed"]
+      }
+    ],
+    "domain_hooks": {}
   }'`}</code></pre>
 
 <p>
   See the <a href="/topics/deploy-hooks/">deploy hooks page</a> for
-  the recipe catalogue (scp+reload, S3 push, PagerDuty on revocation).
+  the recipe catalogue.
 </p>
 
 <h2>What you have now</h2>
@@ -228,8 +236,9 @@ openssl x509 -in fullchain.pem -noout -enddate`}</code></pre>
   <li>A wildcard Let's Encrypt certificate covering
     <code>example.com</code> and every <code>*.example.com</code>
     subdomain.</li>
-  <li>Auto-renewal scheduled, fires within 30 days of expiry.</li>
-  <li>A deploy hook that reloads nginx whenever a new cert lands.</li>
+  <li>Auto-renewal scheduled, 30 days before expiry by default.</li>
+  <li>A deploy hook that tells your server to reload whenever a new cert
+    lands.</li>
   <li>A REST API you can script against, and a web UI for the operators
     who'd rather click.</li>
   <li>An audit log writing one row per issuance, renewal, and hook
