@@ -10,8 +10,8 @@ import Topic from "../../layouts/Topic.astro";
 >
 
 <p>
-  CertMate ships first-class adapters for 29 DNS providers, but
-  reality has more providers than that, and even when there's an
+  CertMate supports 29 DNS providers, but reality has more providers
+  than that, and even when there's an
   adapter you may not want to hand it API credentials. CNAME
   delegation solves both cases. The pattern is to publish ONE record
   on the production DNS — a CNAME at{" "}
@@ -26,7 +26,8 @@ import Topic from "../../layouts/Topic.astro";
   Let's Encrypt's validator follows CNAMEs during DNS-01. When it
   queries <code>_acme-challenge.example.com</code> and the response
   is a CNAME, it follows the chain and reads the TXT at the end of
-  the chain. This is in the ACME spec and has been stable for years.
+  the chain. Let's Encrypt has worked this way for years, and
+  CertMate's alias mode is built on it.
 </p>
 
 <p>
@@ -35,9 +36,13 @@ import Topic from "../../layouts/Topic.astro";
 
 <ol>
   <li>
-    <strong>A validation zone on a provider CertMate speaks.</strong>{" "}
+    <strong>A validation zone on a provider that supports alias mode.</strong>{" "}
     Pick something like <code>validation.example.org</code> on
-    Cloudflare. CertMate gets API credentials to that zone.
+    Cloudflare. CertMate gets API credentials to that zone. Alias mode
+    works on 16 of the 29 providers: Cloudflare, Route53, Azure, Google,
+    PowerDNS, DigitalOcean, Linode, Edge DNS, Gandi, OVH, Namecheap,
+    ArvanCloud, Infomaniak, ACME-DNS, DuckDNS and RFC2136. On the others
+    a request with <code>domain_alias</code> is refused.
   </li>
   <li>
     <strong>A static CNAME on the production zone.</strong> At
@@ -93,9 +98,8 @@ import Topic from "../../layouts/Topic.astro";
 
 <p>
   The supported list covers the major commercial providers plus
-  a handful of self-hosted options, but the long tail is long. deSEC,
-  Gcore, smaller country-specific providers — none of these have
-  first-class adapters today. With CNAME delegation, you don't need
+  a handful of self-hosted options, but the long tail is long. Gcore
+  and smaller country-specific providers have no adapter today. With CNAME delegation, you don't need
   one: keep your authoritative DNS where it is, set up a five-dollar
   Cloudflare zone for validation, point a CNAME, done.
 </p>
@@ -110,8 +114,9 @@ import Topic from "../../layouts/Topic.astro";
   compromised CertMate with a full-zone token can rewrite your MX,
   point your apex at an attacker's IP, vandalize SPF/DKIM/DMARC. The
   same CertMate with credentials to <em>only</em> a validation zone
-  can do exactly one thing: write TXT records on a zone where TXT
-  records are the only thing that exist.
+  can change that zone and nothing else, and a validation zone holds
+  nothing but ACME TXT records. Scope the token to that one zone:
+  CertMate does not narrow it for you.
 </p>
 
 <h3>Your DNS is split across providers</h3>
@@ -166,14 +171,15 @@ import Topic from "../../layouts/Topic.astro";
     <code>_acme-challenge.a.com</code> → <code>...validation...</code>{" "}
     and <code>_acme-challenge.b.com</code> → <code>...validation...</code>{" "}
     at the same time. CertMate handles them with one set of validation
-    credentials.
+    credentials. Two certificates that validate at the same alias name
+    at the same moment are serialised: the second is refused with a 409
+    while the first holds the name.
   </li>
   <li>
-    <strong>For ACME-DNS specifically</strong>, the
-    <code>domain_alias</code> value must match the configured
-    ACME-DNS <code>subdomain</code>/fulldomain exactly. CertMate
-    updates that ACME-DNS record directly and skips cleanup
-    (ACME-DNS keeps only the latest value by design).
+    <strong>For ACME-DNS specifically</strong>, leave{" "}
+    <code>domain_alias</code> out. CertMate always writes to the
+    account's <code>subdomain</code>, the one your CNAME points at, and
+    skips cleanup.
   </li>
 </ul>
 

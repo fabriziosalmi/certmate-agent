@@ -49,8 +49,8 @@ import Topic from "../../layouts/Topic.astro";
 <p>
   Let's Encrypt has had wildcards since 2018 and from day one the
   policy has been: wildcards are issued only via the DNS-01 challenge.
-  Practically every other CA that issues free wildcards (ZeroSSL,
-  Google Public CA, Buypass) inherits the same constraint.
+  The other free ACME CAs CertMate supports (ZeroSSL, Google Trust
+  Services) have the same constraint.
 </p>
 
 <p>
@@ -64,9 +64,11 @@ import Topic from "../../layouts/Topic.astro";
 </p>
 
 <p>
-  So: every wildcard renewal is a DNS-01 dance. If you want a wildcard
-  you're committing to API access to your DNS. There is no path
-  around this.
+  So: every Let's Encrypt wildcard renewal is a DNS-01 dance, and you
+  are committing to API access to a DNS zone: your own, or a
+  validation zone you delegate to with a CNAME (see the end of this
+  page). The one exception in CertMate is Sectigo, which can issue a
+  wildcard for names already authorized in your Sectigo account.
 </p>
 
 <h2>The CertMate request</h2>
@@ -87,8 +89,8 @@ import Topic from "../../layouts/Topic.astro";
 
 <p>
   CertMate runs certbot under the hood with{" "}
-  <code>--dns-cloudflare --domain '*.example.com'</code>, polls for
-  propagation, retrieves the certificate, and stores it under
+  <code>--authenticator dns-cloudflare -d '*.example.com'</code>, waits
+  the provider's propagation time, retrieves the certificate, and stores it under
   <code>/app/certificates/*.example.com/</code> &mdash; the directory is the
   domain verbatim (<code>cert_dir / domain</code>), asterisk included. Quote it
   in a shell.
@@ -115,20 +117,25 @@ import Topic from "../../layouts/Topic.astro";
 <h2>The renewal contract</h2>
 
 <p>
-  Let's Encrypt certs are valid for 90 days. CertMate's auto-renew
-  fires when a certificate is within 30 days of expiry by default; you
-  can override the window per certificate. Each renewal repeats the
-  DNS-01 dance, so the DNS API credentials need to keep working
-  forever — which is the real cost of going wildcard. Rotate the
-  credentials and CertMate's renewal silently breaks until you update
-  the account.
+  Let's Encrypt's default certificates last 90 days. CertMate renews 30
+  days before expiry by default, earlier or later when the CA's ARI
+  window says so, and by lifetime for shorter certificates. The
+  threshold is one setting for the whole instance
+  (<code>renewal_threshold_days</code>), not per certificate. Each
+  renewal repeats the DNS-01 dance, so the DNS API credentials need to
+  keep working forever, which is the real cost of going wildcard.
+  Rotate the credentials and renewals fail until you update the
+  account.
 </p>
 
 <p>
-  The fix is operational: monitor the audit log for renewal failures &mdash;
-  CertMate writes one audit row per attempt. A deploy hook cannot cover this
-  case: <a href="/topics/deploy-hooks/">hooks</a> fire on <code>created</code>
-  and <code>renewed</code>, not on a failure or a revocation.
+  CertMate does not hide the failure: it shows it on the certificate,
+  writes one audit row per renewal that succeeded or failed, and sends a{" "}
+  <code>certificate_failed</code> notification if a channel is configured.
+  A deploy hook cannot cover this case:{" "}
+  <a href="/topics/deploy-hooks/">hooks</a> fire on <code>created</code>{" "}
+  and <code>renewed</code> (and <code>revoked</code>, for client
+  certificates), never on a failed renewal.
 </p>
 
 <h2>Security considerations</h2>
@@ -149,7 +156,7 @@ import Topic from "../../layouts/Topic.astro";
   </li>
   <li>
     <strong>Reduce file permissions aggressively.</strong> CertMate
-    stores cert + key with mode 600 owned by the certmate user, but
+    stores the private key with mode 600, owned by the certmate user, but
     deploy hooks that push the cert elsewhere need to preserve that
     discipline. The hook contract passes file paths via env vars
     (<code>CERTMATE_KEY_PATH</code>, etc.) — never embed the bytes
@@ -161,9 +168,9 @@ import Topic from "../../layouts/Topic.astro";
 
 <p>
   What if your domain's DNS is hosted on a provider CertMate doesn't
-  have a plugin for? You can still get the wildcard, by delegating
-  just the <code>_acme-challenge</code> sub-zone to a provider it
-  does speak. That's the <a href="/topics/cname-delegation/">CNAME
+  support? You can still get the wildcard, by delegating just the{" "}
+  <code>_acme-challenge</code> name to one of the 16 providers that
+  support CertMate's alias mode. That's the <a href="/topics/cname-delegation/">CNAME
   delegation</a> pattern — and it's also the safest way to scope
   DNS API credentials when you don't want CertMate's token to be able
   to edit your main zone.
