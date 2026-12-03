@@ -23,13 +23,13 @@ const topics = [
   {
     slug: "dns-01-explained",
     title: "ACME DNS-01 challenge, end to end",
-    blurb: "Wire-level walkthrough of the validation dance, the four failure modes everyone hits, what CertMate automates.",
+    blurb: "Wire-level walkthrough of the validation dance, the four common failure modes, what CertMate automates.",
     published: true,
   },
   {
     slug: "wildcard-certificates",
     title: "Free wildcard certificates with Let's Encrypt",
-    blurb: "What the wildcard does and doesn't cover, why DNS-01 is mandatory, the apex+wildcard SAN pattern, security implications.",
+    blurb: "What the wildcard does and doesn't cover, why Let's Encrypt requires DNS-01 for it, the apex+wildcard SAN pattern, security implications.",
     published: true,
   },
   {
@@ -66,17 +66,16 @@ const topics = [
 ---
 <Base
   title="Topics — CertMate explainers (DNS-01, wildcards, deploy hooks)"
-  description="Hand-written explainers covering the parts of SSL certificate management that are easy to get wrong: ACME / DNS-01 validation, wildcard issuance, CNAME delegation, deploy hooks. Grounded in the CertMate source."
+  description="Explainers covering the parts of SSL certificate management that are easy to get wrong: ACME / DNS-01 validation, wildcard issuance, CNAME delegation, deploy hooks. Grounded in the CertMate source."
 >
   <header class="topics-head">
     <p class="eyebrow">Curated topics</p>
     <h1>The things that are easy to get wrong.</h1>
     <p class="lead">
-      Hand-written explainers — no AI-generated filler. Each piece is
-      grounded in the
+      Each piece is checked against the
       <a href="https://github.com/fabriziosalmi/certmate" rel="noopener">CertMate source</a>
-      and cites the doc it draws from. The first cuts are landing
-      progressively; the full catalogue below tells you what to expect.
+      and names the doc it draws from; the commands printed on a page were
+      run against a released CertMate.
     </p>
   </header>
 

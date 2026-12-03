@@ -6,7 +6,7 @@ import Topic from "../../layouts/Topic.astro";
   description="DNS-01 is how Let's Encrypt verifies you control a domain when port 80 isn't an option, and the only path to wildcard certificates. Here's what happens over the wire, what can go wrong, and the part CertMate automates."
   slug="dns-01-explained"
   readTime="7 min"
-  source={{ file: "docs/dns-providers.md", section: "Challenge mechanics" }}
+  source={{ file: "docs/dns-providers.md", section: "DNS Propagation Times" }}
 >
 
 <p>
@@ -47,9 +47,9 @@ import Topic from "../../layouts/Topic.astro";
     payload. For wildcards, the same name —
     <code>_acme-challenge.example.com</code> — is also the location
     for <code>*.example.com</code>, which has a subtle consequence:
-    a wildcard order produces two challenges at the same DNS name,
-    and you must publish both values (most providers handle this via
-    multi-value TXT records).
+    an order for both the apex and the wildcard produces two challenges
+    at the same DNS name, and you must publish both values (most
+    providers handle this via multi-value TXT records).
   </li>
   <li>
     <strong>Notify.</strong> The client POSTs to the challenge URL to
@@ -57,11 +57,10 @@ import Topic from "../../layouts/Topic.astro";
   </li>
   <li>
     <strong>Validation.</strong> The CA's authoritative validators
-    (multiple, geographically distributed; Let's Encrypt published
-    the count as five in 2020 and the architecture as
-    "multi-perspective") resolve <code>_acme-challenge.example.com</code>
-    via the public DNS hierarchy. If at least the configured quorum
-    sees the expected value, the challenge passes.
+    (several, from different network perspectives) resolve
+    <code>_acme-challenge.example.com</code> via the public DNS
+    hierarchy. If enough of them see the expected value, the challenge
+    passes.
   </li>
   <li>
     <strong>Finalize.</strong> The client POSTs the CSR, the CA mints
@@ -85,9 +84,12 @@ import Topic from "../../layouts/Topic.astro";
   Your DNS provider's API confirms the TXT record was written. The
   authoritative nameservers haven't picked it up yet. The validator
   queries, sees stale data, marks the challenge failed. The fix is to
-  poll for propagation before notifying the CA — CertMate does this
-  via certbot's <code>--dns-X-propagation-seconds</code> argument,
-  tuned per provider.
+  wait before notifying the CA. CertMate waits a fixed number of
+  seconds, with a default per provider that you can change in the
+  settings (<code>dns_propagation_seconds</code>); for most providers
+  this is certbot's <code>--dns-X-propagation-seconds</code>. Route53 is
+  the exception: its plugin polls the change until AWS reports it in
+  sync.
 </p>
 
 <h3>CAA records</h3>
@@ -97,8 +99,9 @@ import Topic from "../../layouts/Topic.astro";
   <code>digicert.com</code> (because three years ago you bought an EV
   cert and never cleaned up). Let's Encrypt walks the tree, sees the
   restriction, refuses to issue. The fix is to delete or amend the CAA
-  before you start. The symptom is a clear error message from the CA
-  during finalize; CertMate surfaces it in the audit log.
+  before you start. CertMate adds what the CAA records say to the error
+  it returns, and can check them before you issue:{" "}
+  <code>POST /api/certificates/check-caa</code>.
 </p>
 
 <h3>Provider account scope</h3>
@@ -106,9 +109,12 @@ import Topic from "../../layouts/Topic.astro";
 <p>
   Your Cloudflare API token has <em>Zone:DNS:Edit</em> for
   <code>example.com</code> but not for <code>internal.example.com</code>,
-  which lives in a separate zone. The TXT write returns 403. The fix
-  is to widen the token scope, or to issue against a per-zone token
-  (CertMate's multi-account support is exactly this).
+  which lives in a separate zone. The Cloudflare plugin looks for the
+  closest zone the token can see, finds <code>example.com</code>, and
+  writes the TXT there; the CA looks in <code>internal.example.com</code>
+  and does not find it. The fix is to widen the token scope, or to
+  issue against a per-zone token (CertMate's multi-account support is
+  exactly this).
 </p>
 
 <h3>CNAME loops or split-horizon DNS</h3>
@@ -133,26 +139,28 @@ import Topic from "../../layouts/Topic.astro";
   <li>
     Selects the DNS provider plugin from the certificate's
     <code>dns_provider</code> field, loads the credentials from the
-    configured account, and invokes certbot with the right
-    <code>--dns-X-credentials</code> arguments.
+    configured account, and invokes certbot with the plugin's
+    credentials file, the SDK environment (Route53) or CertMate's own
+    DNS hook (Azure, PowerDNS, SOLIDserver, ACME-DNS, custom script),
+    depending on the provider.
   </li>
   <li>
-    Writes the TXT record, polls for propagation with provider-tuned
-    timeouts, validates with the CA, and reads back the certificate.
+    Writes the TXT record, waits the provider's propagation time,
+    validates with the CA, and reads back the certificate.
   </li>
   <li>
     Stores the result in
-    <code>/app/certificates/&lt;domain&gt;/&#123;cert.pem, privkey.pem,
-    fullchain.pem&#125;</code> with restricted permissions.
+    <code>/app/certificates/&lt;domain&gt;/&#123;cert,chain,fullchain,privkey&#125;.pem</code>,
+    with the private key at mode 0600.
   </li>
   <li>
     Fires the configured <a href="/topics/deploy-hooks/">deploy hooks</a>
     so whatever consumes the cert gets the new bytes.
   </li>
   <li>
-    Logs the operation in the audit log with the user / token identity
-    and the wall-clock timing of each phase. If anything fails, the
-    failure mode is in the log with the certbot error verbatim.
+    Logs the operation in the audit log with the user / token identity.
+    If anything fails, the row carries certbot's error, redacted and cut
+    to 500 characters.
   </li>
 </ul>
 
@@ -176,16 +184,16 @@ import Topic from "../../layouts/Topic.astro";
     those &mdash; which is the reason most of this page is about DNS-01.
   </li>
   <li>
-    <strong>Your DNS provider has slow propagation under load and
-    your renewal cadence is tight.</strong> A handful of small
-    providers have publicly documented 60+ second propagation under
-    contention. HTTP-01 is instant on those.
+    <strong>Your DNS provider is slow to propagate.</strong> Every
+    DNS-01 issuance and renewal waits for it; HTTP-01 has no
+    propagation wait.
   </li>
 </ul>
 
 <p>
-  For the wildcard case, there is no alternative. If you want
-  <code>*.example.com</code>, you're doing DNS-01. Continue to
+  For a wildcard from Let's Encrypt, there is no alternative. If you
+  want <code>*.example.com</code> from Let's Encrypt, you're doing
+  DNS-01. Continue to
   <a href="/topics/wildcard-certificates/">the wildcard topic</a> for
   the practical walkthrough.
 </p>

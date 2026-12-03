@@ -4,10 +4,10 @@ import DocsSearch from "../components/DocsSearch.astro";
 ---
 <Base
   title="CertMate Agent — plain answers about TLS certificates, DNS-01 and ACME"
-  description="Explainers on DNS-01 validation, wildcard certificates, CNAME delegation, deploy hooks and automated renewal, plus a documentation assistant that runs a local LLM over CertMate's docs. No credentials, no telemetry."
+  description="Explainers on DNS-01 validation, wildcard certificates, CNAME delegation, deploy hooks and automated renewal, plus a documentation assistant that answers from CertMate's docs with your own LLM server. No CertMate credentials."
 >
   <section class="hero">
-    <p class="eyebrow">Local LLM · Retrieval over the docs · No credentials</p>
+    <p class="eyebrow">Your own LLM · Retrieval over the docs · No credentials</p>
     <h1>Plain answers about<br />TLS certificates.</h1>
     <p class="lead">
       How DNS-01 validation actually works, when a wildcard is worth it, what
@@ -28,9 +28,10 @@ import DocsSearch from "../components/DocsSearch.astro";
 
     <p class="hero-foot subtle">
       <strong>CertMate Agent</strong> also runs as a local documentation
-      assistant: an embedded LLM with retrieval over those docs, answering in
-      your terminal and citing the file it drew from. It holds no credentials
-      and never connects to a running instance — to drive a live CertMate from
+      assistant: a small web server with a chat widget that answers from
+      CertMate's docs with your own LLM server (LM Studio by default). It
+      holds no CertMate credentials and never connects to a running
+      instance. To drive a live CertMate from
       an assistant, use the
       <a href="https://github.com/fabriziosalmi/certmate/blob/main/docs/mcp.md" rel="noopener">MCP server</a>
       that ships with CertMate itself, maintained where the API is maintained.
@@ -43,35 +44,37 @@ import DocsSearch from "../components/DocsSearch.astro";
     <div class="feature">
       <h3>Deterministic lookups</h3>
       <p class="muted">
-        <code>/docs</code> bypasses the LLM entirely and returns ranked excerpts straight from the index, each labelled with the file it came from. <code>/help</code> lists the commands, <code>/reindex</code> rebuilds the index. That is the whole surface.
+        <code>/docs</code> bypasses the chat model and returns ranked excerpts straight from the index, each labelled with the file it came from. <code>/help</code> lists the commands; <code>/reindex</code> rebuilds the index, for an admin, once <code>AGENT_ADMIN_TOKEN</code> is set. That is the whole surface.
       </p>
     </div>
     <div class="feature">
       <h3>Local LLM via LM Studio</h3>
       <p class="muted">
-        Zero data leaves your machine. Point it at any OpenAI-compatible local model to ask questions about CertMate's documentation in your own terminal.
+        Point it at any OpenAI-compatible model server. With a local model, your questions do not leave your machine; an optional OpenRouter fallback sends them out only if you configure it.
       </p>
     </div>
     <div class="feature">
       <h3>Nothing to compromise</h3>
       <p class="muted">
-        It reads documentation. It holds no CertMate credential, opens no connection to a running instance, and has no write path to anything. The API mapping it once had was removed in 0.2.0 — a second mapping of an API maintained elsewhere could only drift, and had.
+        It reads documentation. It holds no CertMate credential, opens no connection to a running instance, and has no write path to one: it writes only its own index and its own SQLite log. The API mapping it once had was removed in 0.2.0 — a second mapping of an API maintained elsewhere could only drift, and had.
       </p>
     </div>
     <div class="feature">
       <h3>Local RAG Engine</h3>
       <p class="muted">
-        A built-in indexer chunks and embeds CertMate's documentation on your machine. Ask <code>/docs DNS-01 validation</code> and get ranked excerpts with their source file, without an external API call.
+        A built-in indexer fetches CertMate's documentation from GitHub, then chunks and embeds it on your machine with your model server. Ask <code>/docs DNS-01 validation</code> and get ranked excerpts with their source file.
       </p>
     </div>
   </section>
 
   <section class="terminal-preview prose">
-    <h2>What it actually looks like.</h2>
+    <h2>What a session looks like.</h2>
     <p class="muted">
-      Three commands, no credentials, no connection to anything but the local
-      model and the index on disk. Answers name the file they came from, so you
-      can go and read it.
+      No CertMate credentials and no connection to a CertMate instance; only{" "}
+      <code>/reindex</code> goes out, to fetch the docs from GitHub.{" "}
+      <code>/docs</code> names the file of every excerpt, and the model is
+      instructed to cite the file too. The exchange below is an example
+      written from the docs, not a recording, and the scores are left out.
     </p>
 
     <div class="terminal-mockup">
@@ -79,16 +82,16 @@ import DocsSearch from "../components/DocsSearch.astro";
         <span class="dot red"></span>
         <span class="dot yellow"></span>
         <span class="dot green"></span>
-        <span class="mockup-title">certmate-agent</span>
+        <span class="mockup-title">certmate-agent (example)</span>
       </div>
       <div class="mockup-body">
         <p class="user-line"><span>&#8250;</span> /docs DNS-01 validation</p>
         <p class="agent-line">Top 3 excerpt(s) for <code>DNS-01 validation</code>:</p>
-        <p class="agent-line"><code>docs/dns-providers.md</code> <em>(DNS-01 challenge)</em> — score 0.82</p>
-        <p class="agent-line"><code>docs/guide.md</code> <em>(Creating a certificate)</em> — score 0.71</p>
-        <p class="agent-line"><code>docs/ca-providers.md</code> <em>(Wildcards)</em> — score 0.64</p>
-        <p class="user-line"><span>&#8250;</span> why does a wildcard need DNS-01?</p>
-        <p class="agent-line">Because HTTP-01 proves control of a single hostname by serving a file on it, and there is no host to serve from for <code>*.example.com</code>. DNS-01 proves control of the zone instead, which is what a wildcard actually asserts. <em>(docs/dns-providers.md)</em></p>
+        <p class="agent-line"><code>docs/dns-providers.md</code> <em>(DNS Propagation Times)</em></p>
+        <p class="agent-line"><code>docs/architecture.md</code> <em>(Key Limitations)</em></p>
+        <p class="agent-line"><code>docs/acme-server.md</code> <em>(Proving control of a name)</em></p>
+        <p class="user-line"><span>&#8250;</span> can CertMate issue a wildcard with HTTP-01?</p>
+        <p class="agent-line">No. Server certificates are validated by DNS-01, by HTTP-01 (no wildcards), or by a Sectigo account that already authorizes the names, so a wildcard needs DNS-01 or Sectigo. <em>(docs/architecture.md)</em></p>
       </div>
     </div>
   </section>

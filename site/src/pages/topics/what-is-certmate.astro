@@ -3,10 +3,10 @@ import Topic from "../../layouts/Topic.astro";
 ---
 <Topic
   title="What CertMate is (and isn't) — vs certbot, Caddy, Traefik"
-  description="CertMate is a self-hosted certificate manager: a web UI and REST API around certbot, with first-class DNS-01 across 29 DNS providers, role-scoped API keys, and a deploy-hook system that pushes renewals to your edge. Here's where it fits."
+  description="CertMate is a self-hosted certificate manager: a web UI and REST API around certbot, with DNS-01 across 29 DNS providers, role-scoped API keys, and a deploy-hook system that pushes renewals to your edge. Here's where it fits."
   slug="what-is-certmate"
   readTime="5 min"
-  source={{ file: "README.md", section: "Why CertMate? / Key Features" }}
+  source={{ file: "README.md", section: "What it does" }}
 >
 
 <p>
@@ -20,7 +20,7 @@ import Topic from "../../layouts/Topic.astro";
 <p>
   CertMate answers that question. It's a service, not a script: a Flask
   app with a web UI, a REST API, persistent state, role-based access
-  control, an audit log, and DNS-01 plugins for 29 DNS providers. You
+  control, an audit log, and DNS-01 support for 29 DNS providers. You
   point it at a domain, pick a provider, and it issues the certificate
   and keeps it renewed. When a renewal lands it fires a configurable
   shell command per domain so nginx / HAProxy / your edge cluster gets
@@ -36,13 +36,16 @@ import Topic from "../../layouts/Topic.astro";
 
 <ol>
   <li>
-    <strong>DNS-01 first.</strong> Every certificate flows through the
-    DNS-01 challenge. HTTP-01 isn't even an option in the UI. That
-    sounds restrictive but it's deliberate: DNS-01 is the only path to
-    wildcard certificates, it works for hosts that aren't on the public
-    internet, and it doesn't need port 80 open anywhere. The cost is
-    that you need API credentials for your DNS provider; CertMate
-    ships 23 first-class adapters so most operators already have one.
+    <strong>DNS-01 first.</strong> DNS-01 is the default challenge.
+    HTTP-01 is available too, in the UI and the API, for names that
+    point to the CertMate server; it cannot issue a wildcard. DNS-01 is
+    the default because it is the path to wildcard certificates with
+    Let's Encrypt, it works for hosts that aren't on the public internet,
+    and it doesn't need port 80 open anywhere. The cost is that you need
+    API credentials for your DNS provider. CertMate supports 29 DNS
+    providers; 25 of them work in the default image, and Namecheap,
+    Scaleway, Hurricane Electric and Dynu need a plugin installed
+    separately.
   </li>
   <li>
     <strong>Multi-account, multi-provider DNS.</strong> You can have
@@ -111,13 +114,13 @@ import Topic from "../../layouts/Topic.astro";
 
 <p>
   Different problem. Internal PKIs issue certificates from your own
-  CA for service-to-service mTLS. CertMate issues certificates from a
-  public CA (Let's Encrypt, ZeroSSL, Google Public CA — see
-  <code>docs/ca-providers.md</code>) for the public hostnames your
-  users hit. Run both if you need both; CertMate's
-  <em>client-certs</em> subsystem also issues internal mTLS certs from
-  a local CA, but that's a complementary path, not a replacement for
-  Vault.
+  CA for service-to-service mTLS. CertMate mainly issues certificates
+  from public CAs (Let's Encrypt, ZeroSSL, Google, DigiCert, SSL.com,
+  Actalis, Sectigo; see <code>docs/ca-providers.md</code>) for the
+  public hostnames your users hit, and can also use a private ACME CA.
+  It has an optional ACME server with a CA of its own (off by default)
+  and a client-certificate CA for mTLS. Those are complementary paths,
+  not a replacement for Vault: run both if you need both.
 </p>
 
 <h2>When CertMate is overkill</h2>
@@ -130,7 +133,7 @@ import Topic from "../../layouts/Topic.astro";
 </p>
 
 <ul>
-  <li>You need wildcard certificates (the answer is always DNS-01).</li>
+  <li>You need wildcard certificates (with Let's Encrypt, that means DNS-01).</li>
   <li>Your cert lives on a host that doesn't speak port 80 to the public internet.</li>
   <li>You have more than one consumer for the same cert.</li>
   <li>You have a compliance requirement to audit who renewed what.</li>
@@ -145,12 +148,14 @@ import Topic from "../../layouts/Topic.astro";
 
 <ul>
   <li><code>modules/core/</code> — the issuance, renewal, and deploy logic.</li>
-  <li><code>modules/web/</code> — Flask routes, RBAC, audit.</li>
-  <li><code>docs/</code> — operator-facing docs, hand-written.</li>
+  <li><code>modules/web/</code> and <code>modules/api/</code> — the routes; RBAC and audit live in <code>modules/core/</code>.</li>
+  <li><code>docs/</code> — operator-facing docs.</li>
   <li>A documentation assistant lives in a sibling repo:
     <a href="https://github.com/fabriziosalmi/certmate-agent" rel="noopener">certmate-agent</a>.
-    Not required for CertMate itself; useful if you want to talk to
-    CertMate in natural language instead of clicking around.
+    Not required for CertMate itself; useful to ask questions about
+    CertMate's documentation. It does not connect to your instance: to
+    drive a live CertMate from an assistant, use the MCP server that
+    ships with CertMate.
   </li>
 </ul>
 
