@@ -6,7 +6,7 @@ import Topic from "../../layouts/Topic.astro";
   description="If a compliance auditor asks 'who renewed cert X on date Y and from what IP', CertMate answers in one query. Here's the schema, what's captured, what isn't, and how to wire the audit log into the rest of your SIEM."
   slug="audit-and-compliance"
   readTime="6 min"
-  source={{ file: "docs/architecture.md", section: "Audit Logging" }}
+  source={{ file: "docs/architecture.md", section: "Audit Trail" }}
 >
 
 <p>
@@ -19,36 +19,48 @@ import Topic from "../../layouts/Topic.astro";
 </p>
 
 <p>
-  CertMate writes one structured audit row per state-changing
-  operation. The schema is stable, the queries are cheap, and the
-  data is enough to answer the questions an auditor actually asks.
+  CertMate writes a structured audit row for issuance, renewal,
+  deletion, downloads, deploy-hook runs, settings changes and access
+  changes. Not every state change has one: a <code>PATCH</code> of a
+  certificate's DNS provider or account writes none, and neither do user
+  password, email and enable/disable changes (role changes do).
 </p>
 
 <h2>The schema</h2>
 
 <p>
-  Every audit entry is a JSON document with a fixed shape:
+  Every audit entry is a JSON document. A certificate creation looks like
+  this:
 </p>
 
 <pre><code>{`{
-  "timestamp": "2026-05-17T18:00:00Z",
-  "operation": "create" | "renew" | "revoke" | "delete" |
-               "download" | "deploy" | "config_change" | ...,
-  "resource_type": "certificate" | "client_cert" | "backup" |
-                   "dns_account" | "setting" | "deploy_hook",
+  "timestamp": "2026-12-03T18:00:00Z",
+  "operation": "create",
+  "resource_type": "certificate",
   "resource_id": "example.com",
-  "status": "success" | "error",
-  "user": "alice@example.com",
+  "status": "success",
+  "user": "api_user",
   "ip_address": "10.0.0.42",
+  "actor": { ... },
+  "trigger": { ... },
   "details": {
-    "common_name": "example.com",
-    "san_domains": ["*.example.com"],
-    "dns_provider": "cloudflare",
-    "dns_account_id": "production",
-    "serial_number": "04:5e:a1:..."
+    "ca_provider": "letsencrypt",
+    "challenge_type": "dns-01",
+    "san_count": 1
   },
   "error": null
 }`}</code></pre>
+
+<p>
+  <code>operation</code> is a name such as <code>create</code>,{" "}
+  <code>renew</code>, <code>delete</code>, <code>download</code>,{" "}
+  <code>deploy_hook</code>, <code>update</code> (settings) or{" "}
+  <code>set_auto_renew</code>. <code>resource_type</code> is, among others,{" "}
+  <code>certificate</code>, <code>client_certificate</code>,{" "}
+  <code>dns_provider</code>, <code>ca_provider</code> or{" "}
+  <code>settings</code>. <code>status</code> is <code>success</code>,{" "}
+  <code>failure</code> or <code>denied</code>.
+</p>
 
 <p>
   The fields worth specifically calling out:
@@ -56,136 +68,150 @@ import Topic from "../../layouts/Topic.astro";
 
 <ul>
   <li>
-    <code>user</code> is written verbatim by the caller &mdash;
-    <code>user or 'system'</code>. For an API key it is
-    <code>api_key:&lt;name&gt;</code>, for a session it is the username. There is
-    no join and no email: the key's <code>created_by</code> records which admin
-    minted it, and stays on the key record rather than being copied onto every
-    audit row.
+    <code>user</code> is the authenticated identity:{" "}
+    <code>api_key:&lt;name&gt;</code> for an API key, the username for a
+    session, <code>api_user</code> for the global{" "}
+    <code>API_BEARER_TOKEN</code>, <code>scheduler</code> for the renewal
+    sweep, <code>system</code> otherwise. There is no join and no email: the
+    key's <code>created_by</code> records which admin minted it, and stays on
+    the key record rather than being copied onto every audit row.
   </li>
   <li>
-    <code>ip_address</code> is the source IP of the HTTP request — or
-    the loopback when CertMate's scheduler is acting on its own
-    (renewals). Useful to distinguish "human action" from "scheduled
-    job".
+    <code>ip_address</code> is the source IP of the HTTP request. Work
+    CertMate does on its own carries <code>localhost</code> or{" "}
+    <code>unknown</code>; together with <code>user</code>, that tells a
+    human action from a scheduled one.
   </li>
   <li>
-    <code>details</code> is a free-form object whose shape depends on
-    the operation. Renewals carry the new serial; deploys carry the
-    hook id; config changes carry a diff of the field that changed.
+    <code>details</code> depends on the operation, and it is deliberately
+    small. A creation records the CA, the challenge type and the number of
+    names; a successful renewal records only <code>force</code>; a settings change
+    records the names of the keys that changed, never their values; a
+    deploy-hook run records the exit code, the duration and the output.
   </li>
   <li>
-    <code>error</code> is null on success, populated on failure with
-    the upstream error verbatim. This is the field your audit query
-    grep against when investigating an incident.
+    <code>error</code> is null on success, and on failure holds the first
+    500 characters of the error. This is the field your audit query
+    greps against when investigating an incident.
   </li>
 </ul>
 
 <h2>What gets written</h2>
 
-<p>
-  CertMate's auditor module exposes specific log methods for the
-  events that matter:
-</p>
-
 <table>
   <thead>
-    <tr><th>Event</th><th>When it fires</th></tr>
+    <tr><th>Row</th><th>When it is written</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>certificate_created</code></td><td>First issuance for a domain.</td></tr>
-    <tr><td><code>certificate_renewed</code></td><td>Successful renewal (new serial number).</td></tr>
-    <tr><td><code>certificate_revoked</code></td><td>Revocation against the CA's OCSP endpoint.</td></tr>
-    <tr><td><code>certificate_downloaded</code></td><td>Anyone fetched the cert / key over the API.</td></tr>
-    <tr><td><code>batch_operation</code></td><td>Bulk issue/renew/revoke kicked off.</td></tr>
-    <tr><td><code>api_request</code></td><td>Non-state-changing API calls (optional, configurable).</td></tr>
-    <tr><td><code>deploy_hook_changed</code></td><td>A hook was created, edited or removed. Note: hook <em>invocation</em> is not audited &mdash; the run and its output land in the deploy history, not the chain.</td></tr>
-    <tr><td><code>settings_changed</code></td><td>Settings and DNS accounts. CA changes are <code>ca_provider_changed</code>.</td></tr>
-    <tr><td><code>authz_denied</code></td><td>A request rejected on role or domain scope.</td></tr>
+    <tr><td><code>create</code> / <code>renew</code> / <code>delete</code> on <code>certificate</code></td><td>Issuance, renewal and deletion of a certificate, with <code>success</code> or <code>failure</code>. A renewal call that found nothing due is a <code>renew</code> row too.</td></tr>
+    <tr><td><code>download</code></td><td>Anyone fetched the cert / key over the API.</td></tr>
+    <tr><td><code>deploy_hook</code></td><td>Every hook run: exit code, duration, stdout and stderr (sanitized, 4096 characters each). Saving the hook config writes one <code>update</code> row.</td></tr>
+    <tr><td><code>update</code> on <code>settings</code></td><td>A settings save, with the names of the changed keys.</td></tr>
+    <tr><td><code>create_account</code> / <code>update_account</code> / <code>delete_account</code></td><td>DNS accounts (<code>dns_provider</code>). CA accounts have <code>create_ca_account</code>, <code>update_ca_account</code> and <code>delete_ca_account</code>.</td></tr>
+    <tr><td>client certificate rows</td><td>Issuance, renewal and revocation of client certificates in CertMate's own CA. CertMate does not revoke certificates issued by a public CA.</td></tr>
+    <tr><td>status <code>denied</code></td><td>A request rejected on role or domain scope, with the attempted resource.</td></tr>
   </tbody>
 </table>
 
 <p>
-  The full method list lives in <code>modules/core/audit.py</code> &mdash;
-  eighteen <code>log_*</code> methods, from <code>log_certificate_created</code>
-  to <code>log_authz_denied</code>. The non-obvious one is
+  The writers live in <code>modules/core/audit.py</code>: sixteen{" "}
+  <code>log_*</code> methods, from <code>log_operation</code> to{" "}
+  <code>log_authz_denied</code>. The non-obvious one is
   <code>log_authz_denied</code>: a request rejected on role or domain scope
-  writes an audit row with the attempted resource. That is what you grep when
-  an auditor asks &ldquo;show me the unauthorized access attempts&rdquo;.
+  writes a <code>denied</code> row with the attempted resource. That is
+  what you grep when an auditor asks &ldquo;show me the unauthorized access
+  attempts&rdquo;.
 </p>
 
 <h2>Queryable patterns</h2>
 
 <p>
-  There is no filtered query endpoint. <code>GET /api/web/audit-logs</code>
-  (admin) returns the most recent entries and takes one parameter,
-  <code>limit</code>, capped at 1000 — you filter client-side.
-  <code>GET /api/audit/export</code> (admin) returns the signed, independently
-  verifiable bundle, optionally sliced by <code>from_seq</code> /
-  <code>to_seq</code>. The patterns auditors actually ask for, answered against
-  what exists:
+  <code>GET /api/activity</code> (viewer role and up) filters on the
+  server, on <code>operation</code>, <code>resource_type</code>,{" "}
+  <code>resource_id</code>, <code>user</code> and <code>status</code>. It
+  searches back through the whole log until it has <code>limit</code>{" "}
+  matches (up to 500) and answers <code>&#123;"entries": [...],
+  "complete": ...&#125;</code>. <code>GET /api/web/audit-logs</code> (admin)
+  returns the latest entries, <code>limit</code> up to 1000.{" "}
+  <code>GET /api/audit/export</code> (admin) returns the signed,
+  independently verifiable bundle, optionally sliced by{" "}
+  <code>from_seq</code> / <code>to_seq</code>. The patterns auditors
+  actually ask for:
 </p>
 
-<h3>"Who renewed cert X in the last 90 days?"</h3>
+<h3>"Who renewed cert X?"</h3>
 
-<pre><code>{`curl -G http://localhost:8000/api/web/audit-logs \\
+<pre><code>{`curl -G http://localhost:8000/api/activity \\
   -H "Authorization: Bearer $TOKEN" \\
-  --data-urlencode "limit=1000" \\
-  | jq '[.[] | select(.operation == "renew"
-        and .resource_id == "example.com")]'`}</code></pre>
-
-<h3>"Show me every failed renewal in the last week"</h3>
-
-<pre><code>{`curl -G http://localhost:8000/api/web/audit-logs \\
-  -H "Authorization: Bearer $TOKEN" \\
-  --data-urlencode "limit=1000" \\
-  | jq '[.[] | select(.operation == "renew" and .status == "error")]'`}</code></pre>
+  --data-urlencode "operation=renew" \\
+  --data-urlencode "resource_id=example.com" \\
+  | jq '.entries[] | {timestamp, user, ip_address, status}'`}</code></pre>
 
 <p>
-  If a thousand entries is not enough reach for the window you need, take the
-  export bundle instead — it is the whole chain, and it verifies off the box.
+  This returns every renewal attempt, including the ones that failed or
+  found nothing due; add <code>status=success</code> to narrow it.
+</p>
+
+<h3>"Show me every failed renewal"</h3>
+
+<pre><code>{`curl -G http://localhost:8000/api/activity \\
+  -H "Authorization: Bearer $TOKEN" \\
+  --data-urlencode "operation=renew" \\
+  --data-urlencode "status=failure" \\
+  | jq '.entries'`}</code></pre>
+
+<p>
+  The export bundle is the whole chain, except entries you archived and
+  pruned, and it verifies off the box.
 </p>
 
 <h3>"Who has access to issue against *.example.com?"</h3>
 
 <p>
   This isn't really an audit-log question — it's an authorization
-  question. The answer comes from the API key registry:
+  question. For API keys, the answer comes from the key registry:
 </p>
 
 <pre><code>{`curl http://localhost:8000/api/keys \\
   -H "Authorization: Bearer $TOKEN" \\
   | jq '.keys[] | select(
-        .role == "operator" and
-        ((.allowed_domains // []) | any(. as $d | "example.com" | inside($d)))
-      )'`}</code></pre>
+        (.role == "operator" or .role == "admin")
+        and (.revoked | not) and (.is_expired | not)
+        and (.allowed_domains == null
+             or any(.allowed_domains[]; ascii_downcase == "*.example.com"))
+      ) | .name'`}</code></pre>
 
 <p>
-  The route is <code>/api/keys</code> — <code>/api/auth/*</code> is the OIDC
-  surface — and it answers with <code>&#123;"keys": [...]&#125;</code>, so the
-  filter walks <code>.keys[]</code> rather than the top level.
+  A key with no <code>allowed_domains</code> can request any name, and a
+  wildcard request matches only the identical wildcard entry. Keys are not
+  the whole answer: operator and admin users, and whoever holds{" "}
+  <code>API_BEARER_TOKEN</code>, can issue too.
 </p>
 
 <h2>Retention and export</h2>
 
 <p>
-  The audit trail is a line-delimited JSON file, not a database, and it is
-  bounded by size rather than by age. A rotating handler keeps
-  <code>CERTMATE_AUDIT_LOG_MAX_BYTES</code> per file (10 MB by default) across
-  <code>CERTMATE_AUDIT_LOG_BACKUP_COUNT</code> files (5), so roughly 60 MB
-  before the oldest entries fall off the end. There is no retention-in-days
-  setting: if your compliance requirement is expressed in time rather than
-  bytes, ship the entries somewhere that keeps them.
+  There are two stores. The readable log,{" "}
+  <code>/app/logs/audit/certificate_audit.log</code>, is bounded by size
+  rather than by age: a rotating handler keeps{" "}
+  <code>CERTMATE_AUDIT_LOG_MAX_BYTES</code> per file (10 MB by default)
+  across <code>CERTMATE_AUDIT_LOG_BACKUP_COUNT</code> files (5), so roughly
+  60 MB before the oldest entries fall off the end. The signed chain,{" "}
+  <code>data/audit/certificate_audit.chain.jsonl</code>, is not rotated.
+  There is no retention-in-days setting: if your compliance requirement is
+  expressed in time, ship the entries somewhere that keeps them.
 </p>
 
 <p>
-  Export the log periodically to your SIEM / log aggregator so the
-  audit trail survives a CertMate disaster:
+  Each line of the readable log is a log record with the JSON entry at
+  the end (<code>&lt;time&gt; - certmate.audit - INFO - &#123;...&#125;</code>),
+  so strip the prefix before a JSON parser sees it:
 </p>
 
-<pre><code>{`# Tail the audit log file directly (JSONL format)
-tail -f /app/logs/audit/certificate_audit.log | \\
-  vector --config /etc/vector/certmate.toml
+<pre><code>{`# Follow the readable log across rotations, JSON only
+tail -F /app/logs/audit/certificate_audit.log \\
+  | sed -u 's/^.* - INFO - //' \\
+  | vector --config /etc/vector/certmate.toml
 
 # Or pull the signed bundle, sliced since your last run
 curl -G http://localhost:8000/api/audit/export \\
@@ -193,35 +219,38 @@ curl -G http://localhost:8000/api/audit/export \\
   --data-urlencode "from_seq=$LAST_SEQ"`}</code></pre>
 
 <p>
-  The on-disk format is line-delimited JSON — every line is one entry
-  — which lines up with how virtually every log shipper expects to
-  ingest data. <code>jq</code>, Splunk, Elastic, Datadog, Loki,
-  Vector: they all read this without configuration.
+  CertMate can also send every entry itself, to syslog, as CEF or over
+  HTTP, with its built-in SIEM sink.
 </p>
 
 <h2>What's not in the audit log (and where to look)</h2>
 
 <ul>
   <li>
-    <strong>Configuration before the change.</strong> CertMate writes
-    a <code>config_change</code> row with the field that changed and
-    the new value. The previous value is in the latest
-    <code>backup_*.zip</code> — CertMate auto-creates a backup
-    immediately before every config change, exactly so you can
-    answer "what did it look like before?"
+    <strong>Configuration before the change.</strong> A settings save
+    writes an <code>update</code> row with the names of the keys that
+    changed. A save also writes a settings backup, and that backup holds
+    the settings as saved: the values from before the change are in the
+    backup before the newest one. Secrets in a backup are masked unless{" "}
+    <code>CERTMATE_BACKUP_PASSPHRASE</code> is set.
   </li>
   <li>
-    <strong>The bytes of the private key.</strong> The audit log
-    records that a key was generated or rotated and what its
-    fingerprint is. The actual bytes live in{" "}
-    <code>/app/certificates/&lt;domain&gt;/privkey.pem</code> with
-    mode 600 and never enter the audit stream.
+    <strong>Anything about the private key.</strong> The audit log records
+    that a certificate was issued or renewed, never the key: no bytes and
+    no fingerprint. The key lives in{" "}
+    <code>/app/certificates/&lt;domain&gt;/privkey.pem</code> with mode 600.
   </li>
   <li>
-    <strong>HTTP request bodies.</strong> CertMate logs that a
-    request happened, what user, against what resource, with what
-    outcome. It doesn't log the full request body — that would be a
-    PII-exfiltration risk in a multi-tenant deployment.
+    <strong>HTTP request bodies.</strong> CertMate logs the operation,
+    the user, the resource and the outcome. It doesn't log the full
+    request body — that would be a PII-exfiltration risk in a
+    multi-tenant deployment.
+  </li>
+  <li>
+    <strong>Failed local logins.</strong> A wrong password or a bad token
+    writes no audit row; take them from the HTTP access log (401 and 429
+    on <code>/api/auth/login</code>). OIDC failures are audited as{" "}
+    <code>oidc_login_failure</code>.
   </li>
 </ul>
 
@@ -242,18 +271,22 @@ curl -G http://localhost:8000/api/audit/export \\
   </li>
   <li>
     Ship the audit log to your SIEM with a real-time tail (Vector,
-    Filebeat, Promtail) — file path{" "}
-    <code>/app/logs/audit/certificate_audit.log</code>.
+    Filebeat, Promtail) of{" "}
+    <code>/app/logs/audit/certificate_audit.log</code>, or with the
+    built-in sink.
   </li>
   <li>
-    Wire alerts on <code>auth_failure</code> bursts (signal of
-    credential probing) and <code>renew/error</code> repeats (signal
-    of a broken DNS path before the cert expires).
+    Alert on bursts of <code>status: denied</code> and of{" "}
+    <code>oidc_login_failure</code> (signal of probing), and on repeated{" "}
+    <code>renew</code> / <code>failure</code> rows (signal of a broken DNS
+    path before the cert expires).
   </li>
   <li>
-    Run CertMate's signed container image (every release ships with
-    cosign signature + SLSA L3 provenance — see the release page) so
-    the binary you're auditing is the binary that left CI.
+    Run a published image: each one carries an SBOM and BuildKit
+    provenance attestations, so you can check which source and build
+    produced the binary you're auditing
+    (<code>docker buildx imagetools inspect &lt;image&gt; --format '&#123;&#123; json .Provenance &#125;&#125;'</code>).
+    The images are not signed.
   </li>
 </ol>
 

@@ -6,30 +6,40 @@ import Topic from "../../layouts/Topic.astro";
   description="A certificate is a 90-day commitment, every 90 days, forever. CertMate's scheduler handles the renewal arithmetic, but the operational discipline around it — monitoring failures, rotating keys, surviving a DNS API outage — is yours. Here's the contract."
   slug="auto-renew-and-rotation"
   readTime="6 min"
-  source={{ file: "docs/architecture.md", section: "Renewal" }}
+  source={{ file: "docs/architecture.md", section: "Auto-Renewal" }}
 >
 
 <p>
-  Let's Encrypt certificates are valid for 90 days. The community
-  consensus, baked into every ACME client, is to renew at 60 days —
-  giving you a 30-day buffer before expiry to notice and fix a broken
-  renewal. CertMate follows that consensus. The interesting questions
-  aren't "when does it renew" but "what happens when it doesn't, and
-  how do you know."
+  A Let's Encrypt certificate with the default (<code>classic</code>)
+  profile is valid for 90 days, and CertMate renews it 30 days before it
+  expires. That leaves a month to notice and fix a broken renewal. The
+  shorter profiles renew at a third of their lifetime (half of it under
+  10 days): a 45-day <code>tlsserver</code> certificate at 15 days left, a
+  160-hour <code>shortlived</code> one at about 3.3 days left. The
+  interesting questions aren't "when does it renew" but "what happens when
+  it doesn't, and how do you know."
 </p>
 
 <h2>The scheduler</h2>
 
 <p>
   CertMate's background scheduler runs an <code>APScheduler</code> cron job
-  <strong>once a day, at 02:00</strong>. <code>renewal_threshold_days</code> is
-  a <strong>global</strong> setting (default 30, clamped to 1&ndash;365) &mdash;
-  there is no per-certificate override. On each pass it walks the certificate
-  list and, for every one whose{" "}
-  <code>days_until_expiry &lt;= renewal_threshold_days</code> and whose{" "}
-  <code>auto_renew</code> is true, fires a renewal. A certificate that crosses
-  the threshold at 02:01 waits until the next day, which is why the default
-  threshold is thirty days and not three.
+  <strong>once a day, between 02:00 and 03:00 UTC</strong> (02:00 plus up to
+  an hour of random delay). <code>renewal_threshold_days</code> is a{" "}
+  <strong>global</strong> setting (default 30, 1&ndash;365); there is no
+  per-certificate override. On each pass it renews every certificate with{" "}
+  <code>auto_renew</code> on that is past its renewal instant: the threshold,
+  when the threshold is at most half the certificate's lifetime, otherwise a
+  third of the lifetime; and earlier if the CA's ARI window says so. A
+  certificate whose key is missing or does not match is due too. The global{" "}
+  <code>auto_renew</code> setting switches the whole sweep off.
+</p>
+
+<p>
+  The half-lifetime rule matters if you raise the threshold: on a 90-day
+  certificate, 44 is the highest value that takes effect. 45 is just over
+  half the lifetime, so it is ignored and the certificate renews at 30 days
+  left.
 </p>
 
 <p>
@@ -50,11 +60,16 @@ import Topic from "../../layouts/Topic.astro";
     <tr><th>Field</th><th>Default</th><th>Purpose</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>auto_renew</code></td><td><code>true</code></td><td>Master switch per certificate.</td></tr>
-    <tr><td><code>renewal_threshold_days</code></td><td><code>30</code></td><td>Renew when expiry is within N days. Some operators set this lower (14) for low-traffic certs to minimize unnecessary issuance; some set it higher (45) when the deploy hook is heavy.</td></tr>
-    <tr><td><code>dns_provider</code> + <code>dns_account_id</code></td><td>at-creation values</td><td>Renewals use the same DNS path that issued the cert. To move a certificate to a different provider or account, reissue it: <code>POST /api/certificates/&lt;domain&gt;/reissue</code>. There is no PATCH route.</td></tr>
+    <tr><td><code>auto_renew</code></td><td><code>true</code></td><td>Switch per certificate.</td></tr>
+    <tr><td><code>dns_provider</code> + <code>account_id</code></td><td>at-creation values</td><td>Renewals use the same DNS path that issued the cert. To move a certificate to another provider or account, <code>PATCH /api/certificates/&lt;domain&gt;</code> with both fields; the next renewal uses them.</td></tr>
   </tbody>
 </table>
+
+<p>
+  <code>renewal_threshold_days</code> is not in this table because it is not
+  per certificate: it is the global setting above, readable from{" "}
+  <code>GET /api/web/settings</code>.
+</p>
 
 <h2>Force a renewal</h2>
 
@@ -71,35 +86,41 @@ import Topic from "../../layouts/Topic.astro";
   -d '{ "force": true }'`}</code></pre>
 
 <p>
-  Without <code>force</code>, CertMate refuses to renew a certificate
-  whose expiry is still far enough away — Let's Encrypt has rate
-  limits (50 certs / domain / week, 5 duplicates / week) and a renewal
-  loop bug is one of the few ways to hit them.
+  Without <code>force</code>, a certificate that is not due is left alone:
+  the call answers 200 with <code>"renewed": false</code> and "Certificate
+  not yet due for renewal". That protects the CA's rate limits, and a
+  renewal loop is one of the few ways to hit them.
 </p>
 
 <h2>Key rotation: same name, new private key</h2>
 
 <p>
-  Every renewal in CertMate is what certbot calls a "true renewal" —
-  it generates a fresh private key, builds a new CSR, and gets a new
-  certificate from the CA. The certificate's serial number changes,
-  the public key changes, the private key changes. The CN and SAN
-  list don't.
+  Every renewal of a certificate whose key CertMate holds is what certbot
+  calls a "true renewal": it generates a fresh private key, builds a new
+  CSR, and gets a new certificate from the CA. The serial number, the
+  public key and the private key change; the CN and SAN list don't. A
+  certificate issued from your own CSR is the exception: it renews with
+  the stored CSR, so its key stays the same.
 </p>
 
 <p>
   This means you don't need a separate "rotate the key" workflow. You
-  rotate the key by forcing a renewal:
+  rotate the key by forcing a renewal, with the same call as above:
 </p>
 
 <pre><code>{`curl -X POST http://localhost:8000/api/certificates/example.com/renew \\
   -H "Authorization: Bearer $TOKEN" \\
-  -d '{ "force": true, "reason": "scheduled-key-rotation" }'`}</code></pre>
+  -H "Content-Type: application/json" \\
+  -d '{ "force": true }'`}</code></pre>
 
 <p>
-  The <code>reason</code> field lands in the audit log alongside the
-  new serial number, which is helpful when an auditor asks "when was
-  the key for this cert last rotated."
+  The <code>Content-Type</code> header is not optional: without it the body
+  is not read, <code>force</code> is false, and the answer is "not yet due".
+  The audit row for the call is a <code>renew</code> with{" "}
+  <code>details.force</code>; it carries no reason and no serial number.
+  To answer "when was the key for this cert last rotated", read the
+  certificate's dates and serial from <code>GET /api/certificates/&lt;domain&gt;</code>
+  or from the file itself.
 </p>
 
 <h2>When auto-renewal fails</h2>
@@ -113,26 +134,30 @@ import Topic from "../../layouts/Topic.astro";
 
 <p>
   Someone rotated the Cloudflare token in the Cloudflare UI without
-  updating CertMate. The next renewal attempt returns 401 from
-  Cloudflare's API. CertMate writes a failed audit row with the
-  upstream message and stops retrying for an exponential back-off
-  window.
+  updating CertMate. The next renewal attempt fails at Cloudflare's API.
+  CertMate writes a <code>renew</code> audit row with{" "}
+  <code>status: failure</code> and the first 500 characters of the error,
+  sends <code>certificate_failed</code> to your notification channels, and
+  tries again at the next daily sweep. There is no back-off: it is one
+  attempt a night until the cause is fixed.
 </p>
 
 <p>
-  The way you notice this in time is by watching the audit log &mdash;
-  <code>certificate_revoked</code> is one of the events it records. There is no
-  deploy-hook event for it: hooks fire on <code>created</code> and
-  <code>renewed</code> only, so a revocation cannot page you through that path.
+  The way you notice this in time is the <code>certificate_failed</code>
+  notification and the failed <code>renew</code> rows. Deploy hooks do not
+  help here: they fire on <code>created</code> and <code>renewed</code> by
+  default, and the <code>revoked</code> event they can opt in to fires when
+  a client certificate is revoked, not when a renewal fails.
 </p>
 
 <h3>CAA record drift</h3>
 
 <p>
   Someone added a CAA record that excludes Let's Encrypt. Renewal
-  worked last week. This week, it doesn't. CertMate surfaces the CA's
-  exact error message in the audit log — the words "CAA record
-  prevents issuance" are unambiguous enough that the fix is obvious.
+  worked last week. This week, it doesn't. The CA's error lands in the
+  failed audit row (cut at 500 characters), and the CAA wording in it is
+  usually enough to point at the fix. To check before a renewal,{" "}
+  <code>POST /api/certificates/check-caa</code>.
 </p>
 
 <h3>Let's Encrypt rate limit</h3>
@@ -147,11 +172,11 @@ import Topic from "../../layouts/Topic.astro";
 <h3>DNS provider outage</h3>
 
 <p>
-  Rare but real. CertMate's behavior is to retry with the back-off
-  schedule baked into the certbot plugin (typically 3 attempts over
-  a few minutes). If the outage outlasts that, the renewal fails and
-  is retried on the next scheduler pass &mdash; the following day at 02:00. For a sub-30-day expiry buffer this is fine; for a tight
-  renewal window you'll want to pin to a DR account
+  Rare but real. CertMate runs certbot once per renewal, with a 30-minute
+  cap; it does not retry within the same sweep. If the outage is still
+  there, the renewal fails and is retried on the next sweep, the following
+  night between 02:00 and 03:00 UTC. With a 30-day buffer this is fine;
+  for a tight renewal window you'll want to pin to a DR account
   (<a href="/topics/multi-account-dns/">multi-account DNS</a>) or
   delegate validation to a more reliable provider
   (<a href="/topics/cname-delegation/">CNAME delegation</a>).
@@ -160,14 +185,13 @@ import Topic from "../../layouts/Topic.astro";
 <h2>What you should monitor</h2>
 
 <p>
-  Two queries against the audit log give you most of the operational
-  signal you need:
+  Two queries give you most of the operational signal you need:
 </p>
 
 <ul>
   <li>
     <strong>Recent failed renewals.</strong> Anything with
-    <code>operation=renew</code> and <code>status=error</code> in
+    <code>operation=renew</code> and <code>status=failure</code> in
     the last 24 hours. A single failure is recoverable on the next
     pass; the same cert failing three times running is a paging event.
   </li>
@@ -181,30 +205,36 @@ import Topic from "../../layouts/Topic.astro";
 </ul>
 
 <p>
-  CertMate's own <code>/api/certificates</code> endpoint answers the second
-  question directly — every record carries <code>days_until_expiry</code> and
-  <code>auto_renew</code>, so the filter is a one-liner against the response.
-  The first is a ranged audit-log read against{" "}
-  <code>/api/web/audit-logs</code>, filtered client-side on
-  <code>operation == "renew" and status == "error"</code>.
+  <code>GET /api/certificates</code> answers the second question directly:
+  every record carries <code>days_until_expiry</code> and{" "}
+  <code>auto_renew</code>, so the filter is a one-liner against the
+  response. The first is a filtered read of the audit log, done on the
+  server:
 </p>
+
+<pre><code>{`curl -G http://localhost:8000/api/activity \\
+  -H "Authorization: Bearer $TOKEN" \\
+  --data-urlencode "operation=renew" \\
+  --data-urlencode "status=failure" \\
+  | jq '.entries'`}</code></pre>
 
 <h2>Disabling auto-renewal</h2>
 
 <p>
   Sometimes you don't want a certificate auto-renewed — a one-off cert
   for a migration, a deprecated service, a cert that's being moved
-  off CertMate. PATCH the record:
+  off CertMate. Turn it off with a PUT:
 </p>
 
-<pre><code>{`curl -X POST http://localhost:8000/api/certificates/example.com/auto-renew \\
+<pre><code>{`curl -X PUT http://localhost:8000/api/certificates/example.com/auto-renew \\
   -H "Authorization: Bearer $TOKEN" \\
+  -H "Content-Type: application/json" \\
   -d '{ "enabled": false }'`}</code></pre>
 
 <p>
   CertMate keeps the certificate on disk (you still control when to
-  delete it) but stops touching it. The audit log records who turned
-  auto-renewal off and when.
+  delete it) but stops renewing it. The audit log records a{" "}
+  <code>set_auto_renew</code> row with who turned it off and when.
 </p>
 
 </Topic>

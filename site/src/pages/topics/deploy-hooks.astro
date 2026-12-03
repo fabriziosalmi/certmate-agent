@@ -3,25 +3,24 @@ import Topic from "../../layouts/Topic.astro";
 ---
 <Topic
   title="Deploy hooks: from renewed certificate to live edge"
-  description="A renewed certificate sitting on disk is half the job. CertMate's deploy hook system runs a shell command per domain when a cert is created or renewed — and the env contract is explicit enough to script against. Here's the schema, the security model, and the recipes that actually work."
+  description="A renewed certificate sitting on disk is half the job. CertMate's deploy hook system runs a shell command per domain when a cert is created or renewed — and the env contract is explicit enough to script against. Here's the schema, the security model, and recipes that pass the safety check."
   slug="deploy-hooks"
   readTime="8 min"
-  source={{ file: "docs/deploy-hooks.md", section: "What a hook is + Recipes" }}
+  source={{ file: "docs/deploy-hooks.md", section: "What a hook is" }}
 >
 
 <p>
   Certificate renewal isn't done when the bytes hit disk. The
   interesting part is everything <em>after</em> renewal: reloading
-  nginx, syncing the cert to an HAProxy peer, pushing the bundle to
-  an S3 bucket your edge consumers read, paging on revocation.
-  CertMate's deploy hooks are the contract between "cert renewed"
-  and that downstream work.
+  a web server, syncing the cert to a peer, pushing the bundle to
+  a bucket your edge consumers read. CertMate's deploy hooks are the
+  contract between "cert renewed" and that downstream work.
 </p>
 
 <h2>The schema</h2>
 
 <p>
-  A hook is a JSON object with five fields:
+  A hook is a JSON object with seven fields:
 </p>
 
 <table>
@@ -31,10 +30,11 @@ import Topic from "../../layouts/Topic.astro";
   <tbody>
     <tr><td><code>id</code></td><td>string</td><td>yes</td><td>Stable identifier. The UI auto-generates a UUID. Used by <code>/api/deploy/test/&lt;id&gt;</code>.</td></tr>
     <tr><td><code>name</code></td><td>string</td><td>yes</td><td>Human label shown in the UI and audit log.</td></tr>
-    <tr><td><code>command</code></td><td>string</td><td>yes</td><td>A single shell command run via <code>sh -c</code>. Max 1024 chars.</td></tr>
+    <tr><td><code>command</code></td><td>string</td><td>yes</td><td>A single shell command run via <code>sh -c</code>. Max 1024 chars, and it must pass the safety check below.</td></tr>
     <tr><td><code>enabled</code></td><td>boolean</td><td>no</td><td>Default <code>true</code>. Disabled hooks skip automatic firing but can still be tested manually.</td></tr>
-    <tr><td><code>timeout</code></td><td>integer</td><td>no</td><td>Seconds. Default 30, capped at the system max (300).</td></tr>
-    <tr><td><code>on_events</code></td><td>string[]</td><td><strong>effectively yes</strong></td><td>Which events fire this hook: <code>["created", "renewed"]</code>. The filter is <code>event_type in hook.get('on_events', [])</code>, so an <strong>absent or empty list matches nothing and the hook never fires automatically</strong> &mdash; it does not mean &ldquo;all events&rdquo;. A manual test still runs it.</td></tr>
+    <tr><td><code>timeout</code></td><td>integer</td><td>no</td><td>Seconds. Default 30, capped at 300.</td></tr>
+    <tr><td><code>on_events</code></td><td>string[]</td><td>no</td><td>Which events fire this hook. Omitted, it is saved as <code>["created", "renewed"]</code>. An explicit empty list never fires automatically; a manual test still runs it. <code>revoked</code> can be added: it fires when a client certificate is revoked.</td></tr>
+    <tr><td><code>window</code></td><td>object</td><td>no</td><td>A maintenance window, e.g. <code>&#123;"start": "02:00", "end": "04:00", "days": ["mon", "tue"], "timezone": "Europe/Rome"&#125;</code>. The certificate renews when it is due; the deploy waits until the window is open. Omitted means "deploy immediately".</td></tr>
   </tbody>
 </table>
 
@@ -45,12 +45,12 @@ import Topic from "../../layouts/Topic.astro";
 <ul>
   <li>
     <strong><code>global_hooks</code></strong> — fire for every
-    domain. Good for "reload nginx after any cert changes."
+    domain. Good for "reload the web server after any cert changes."
   </li>
   <li>
     <strong><code>domain_hooks</code></strong> — keyed by exact
     domain name. Good for "push the LB cert for{" "}
-    <code>api.example.com</code> to S3 after that specific cert
+    <code>api.example.com</code> to a bucket after that specific cert
     renews."
   </li>
 </ul>
@@ -59,7 +59,7 @@ import Topic from "../../layouts/Topic.astro";
 
 <p>
   Every invocation receives these environment variables in the hook's
-  process. Script against these names; CertMate guarantees them.
+  process. Script against these names.
 </p>
 
 <table>
@@ -68,89 +68,87 @@ import Topic from "../../layouts/Topic.astro";
   </thead>
   <tbody>
     <tr><td><code>CERTMATE_DOMAIN</code></td><td><code>api.example.com</code></td></tr>
+    <tr><td><code>CERTMATE_HOST</code></td><td>Where the certificate is served: its address for an IP certificate, the host its metadata names, its name otherwise.</td></tr>
     <tr><td><code>CERTMATE_CERT_PATH</code></td><td><code>/app/certificates/api.example.com/cert.pem</code></td></tr>
-    <tr><td><code>CERTMATE_KEY_PATH</code></td><td><code>/app/certificates/api.example.com/privkey.pem</code></td></tr>
+    <tr><td><code>CERTMATE_KEY_PATH</code></td><td><code>/app/certificates/api.example.com/privkey.pem</code>. Unset for a certificate issued from your own CSR, whose key CertMate does not hold.</td></tr>
     <tr><td><code>CERTMATE_FULLCHAIN_PATH</code></td><td><code>/app/certificates/api.example.com/fullchain.pem</code></td></tr>
-    <tr><td><code>CERTMATE_EVENT</code></td><td><code>created</code> / <code>renewed</code> / <code>manual</code></td></tr>
-    <tr><td><code>CERTMATE_DRY_RUN</code></td><td>Set to <code>1</code> during dry-run only; absent otherwise.</td></tr>
+    <tr><td><code>CERTMATE_CHAIN_PATH</code></td><td><code>/app/certificates/api.example.com/chain.pem</code></td></tr>
+    <tr><td><code>CERTMATE_TAGS</code></td><td>The certificate's tags, comma-separated: <code>web,loadbalancer</code>. Always set, empty when there are none.</td></tr>
+    <tr><td><code>CERTMATE_EVENT</code></td><td><code>created</code> / <code>renewed</code> / <code>revoked</code> / <code>manual</code> / <code>test</code></td></tr>
+    <tr><td><code>CERTMATE_DRY_RUN</code></td><td><code>1</code> when the hook runs from <em>Test</em>; absent otherwise.</td></tr>
   </tbody>
 </table>
 
 <p>
-  The <code>CERTMATE_DRY_RUN</code> flag is the one nobody thinks
-  about until they need it: when CertMate is running a renewal in
-  staging mode, it still fires hooks so the wiring stays exercised,
-  but it also sets that flag so your hook can short-circuit. See the
-  "Skip hooks during dry-run" recipe below.
+  <code>CERTMATE_DRY_RUN</code> is set only when you press <em>Test</em> in
+  the UI or call <code>POST /api/deploy/test/&lt;id&gt;</code> with a JSON body
+  (<code>&#123;&#125;</code> is enough; without one the call answers 500). A renewal
+  against a staging CA does not set it: the hook runs for real.
 </p>
 
-<h2>Recipes that actually work</h2>
-
-<h3>Reload nginx</h3>
-
-<p>The minimal global hook:</p>
-
-<pre><code>/usr/sbin/nginx -s reload</code></pre>
+<h2>What a command can be</h2>
 
 <p>
-  No env vars referenced — nginx already knows where the certs live
-  via its config. The hook timeout default (30s) is generous; if you
-  see <code>timeout after 30s</code> in the audit log, something is
-  blocking the reload, not the hook.
+  The safety check refuses a command that contains a line break,{" "}
+  <code>;</code>, <code>&amp;&amp;</code>, <code>||</code>, a backtick,{" "}
+  <code>$(</code>, <code>$&#123;</code> (other than{" "}
+  <code>$&#123;CERTMATE_...&#125;</code>), a redirect to an absolute path
+  (<code>&gt; /</code>), a here-doc (<code>&lt;&lt;</code>),{" "}
+  <code>eval</code>, <code>source</code> or <code>. file</code>. So a hook
+  is one command, with pipes at most. Anything with steps or conditions
+  goes in a script on a volume you mount into the container, and the hook
+  is the script's path.
 </p>
 
-<h3>Sync to a remote nginx peer</h3>
-
-<pre><code>{`scp -i /etc/certmate/deploy_key \\
-  "$CERTMATE_FULLCHAIN_PATH" "$CERTMATE_KEY_PATH" \\
-  deploy@nginx-2.internal:/etc/nginx/certs/$CERTMATE_DOMAIN/ \\
-  && ssh -i /etc/certmate/deploy_key deploy@nginx-2.internal \\
-       'sudo systemctl reload nginx'`}</code></pre>
-
 <p>
-  Put this in a <code>domain_hooks</code> entry for the specific
-  cert. The SSH key is restricted to a single command on the remote
-  side via <code>authorized_keys</code> + <code>command=</code> — see
-  the security model below.
+  The image has <code>bash</code> and <code>curl</code>, and no nginx, ssh,
+  scp or aws CLI. A hook that needs another tool runs it from your script
+  on a mounted volume, or calls a service that has it.
 </p>
 
-<h3>Push to an S3 bucket</h3>
+<h2>Recipes that pass the check</h2>
 
-<pre><code>{`aws s3 cp "$CERTMATE_FULLCHAIN_PATH" \\
-  "s3://my-certs-bucket/$CERTMATE_DOMAIN/fullchain.pem" \\
-  --sse aws:kms --acl private`}</code></pre>
+<h3>Tell a web server to reload</h3>
+
+<pre><code>{`curl -fsS -X POST https://your-host/reload-hook`}</code></pre>
 
 <p>
-  Useful when the consumer of the cert is a Lambda, a Fastly
-  origin-shielded edge config, or anything else that reads
-  certificates from S3.
+  No env vars referenced: the server already knows where the certs live.
+  If you see <code>timeout after 30s</code> in the hook's result,
+  something is blocking the call, not the hook.
+</p>
+
+<h3>Run your own script</h3>
+
+<pre><code>{`/hooks/deploy.sh "$CERTMATE_DOMAIN"`}</code></pre>
+
+<p>
+  <code>/hooks</code> is a volume you mount, for example{" "}
+  <code>./hooks:/hooks:ro</code> in your compose file. The script reads
+  the <code>CERTMATE_*</code> variables and can do whatever needs steps:
+  copy the files to a peer, reload a service, notify a channel. Put it in
+  a <code>domain_hooks</code> entry to limit it to one certificate.
 </p>
 
 <h3>Reacting to a specific event</h3>
 
-<pre><code>{`if [ "$CERTMATE_EVENT" = "created" ]; then
-  curl -s -X POST "$SLACK_WEBHOOK" \\
-    -H 'Content-Type: application/json' \\
-    -d "{
-          \\"summary\\": \\"New cert issued: $CERTMATE_DOMAIN\\",
-          \\"event\\": \\"$CERTMATE_EVENT\\"
-        }"
-fi`}</code></pre>
-
 <p>
-  Scope it with <code>on_events: ["created"]</code> so the hook is only invoked
-  for that event in the first place. There is no revocation event: the mapping
-  in <code>deployer.py</code> covers <code>certificate_created</code> and
-  <code>certificate_renewed</code> only.
+  Scope the hook with <code>on_events: ["created"]</code> so it is only
+  invoked for that event, then post the event as it is:
 </p>
 
-<h3>Skip during dry-run</h3>
+<pre><code>{`curl -fsS -X POST "https://hooks.example.com/certmate?domain=$CERTMATE_DOMAIN&event=$CERTMATE_EVENT"`}</code></pre>
+
+<h3>Skip during a test</h3>
+
+<p>
+  In your script, as its first lines:
+</p>
 
 <pre><code>{`if [ -n "$CERTMATE_DRY_RUN" ]; then
-  echo "dry-run, skipping deploy"
+  echo "test run, skipping deploy"
   exit 0
-fi
-# real work here`}</code></pre>
+fi`}</code></pre>
 
 <h2>Security model</h2>
 
@@ -158,21 +156,22 @@ fi
   Deploy hooks run as the CertMate process user, with the full
   process environment, and execute under <code>sh -c</code>. That's
   enough power that CertMate enforces some guardrails on the
-  configured command string:
+  configured command string, both when it is saved and when it runs:
 </p>
 
 <ul>
   <li>
-    <strong>Blocked shell patterns.</strong> Commands containing
-    obviously-malicious shapes (eval, rm -rf /, fork bombs) are
-    rejected at write time. The list is non-exhaustive on purpose
-    — it stops accidents, not a determined attacker who already
-    has admin on CertMate.
+    <strong>Blocked shell patterns.</strong> The list in the previous
+    section. It stops accidents and command chaining, not a determined
+    attacker who already has admin on CertMate: <code>rm -rf /</code> as
+    a single command passes it.
   </li>
   <li>
-    <strong>Blocked file references.</strong> Reading sensitive
-    paths (<code>/etc/shadow</code>, the CertMate sqlite database)
-    via simple <code>cat</code>-style commands is rejected.
+    <strong>Blocked file references.</strong> A command that names{" "}
+    <code>settings.json</code>, <code>api_bearer_token</code>,{" "}
+    <code>client_secret</code>, <code>vault_token</code> or{" "}
+    <code>.env</code> is refused, whatever the command. Other paths are
+    not checked.
   </li>
   <li>
     <strong>1024-char command limit.</strong> Forces complex logic
@@ -187,58 +186,59 @@ fi
 </ul>
 
 <p>
-  The real boundary is process-level. If you need the hook to run as
-  a different user, restart a privileged service, or change ownership
-  on files, use <code>sudo</code> with a narrowly-scoped sudoers
-  entry rather than running CertMate as root.
+  The real boundary is process-level: the hook can do whatever the
+  CertMate process user can. Keep CertMate unprivileged, and have the hook
+  ask a service that holds the privilege rather than hold it itself.
 </p>
 
-<h2>Audit, debug, dry-run</h2>
+<h2>Audit, debug, test</h2>
 
 <p>
-  Every hook firing writes an audit row with the user / token that
-  triggered it (or the renewal scheduler, for automatic firings),
-  the exit code, stdout / stderr truncated to a reasonable bound,
-  and the wall-clock duration. The UI also has a per-hook
-  <em>Test</em> button that fires the hook with the most recent
-  certificate's paths so you can verify the wiring without forcing
-  an actual renewal.
+  Every hook run writes a <code>deploy_hook</code> audit row with the exit
+  code, the duration and stdout / stderr (sanitized, cut at 4096
+  characters each). A manual run or a test carries the user who started
+  it; an automatic run after a renewal is recorded as{" "}
+  <code>system</code>. The UI also has a per-hook <em>Test</em> button. It
+  runs the hook with the placeholder domain <code>test.example.com</code>,
+  whose files do not exist, and with <code>CERTMATE_DRY_RUN=1</code>, so
+  you can check the wiring without forcing a renewal.
 </p>
 
 <p>
-  Common failures, transcribed from the audit log:
+  Common failures:
 </p>
 
 <table>
   <thead>
-    <tr><th>Message</th><th>Cause</th></tr>
+    <tr><th>Message</th><th>Where</th><th>Cause</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>timeout after 30s</code></td><td>Hook ran longer than its <code>timeout</code>. Bump it (max 300s) or background the work.</td></tr>
-    <tr><td><code>Deploy hooks disabled</code></td><td><code>deploy_hooks.enabled</code> is <code>false</code>. Master switch.</td></tr>
-    <tr><td><code>No hooks configured for &lt;domain&gt;</code></td><td>No global hooks AND no entry under <code>domain_hooks[&lt;domain&gt;]</code>.</td></tr>
+    <tr><td><code>timeout after 30s</code></td><td>the hook's result and audit row</td><td>Hook ran longer than its <code>timeout</code>. Bump it (max 300s) or background the work.</td></tr>
+    <tr><td><code>Deploy hooks are disabled. Enable them in Settings → Deploy.</code></td><td>the answer of <em>Deploy now</em></td><td><code>deploy_hooks.enabled</code> is <code>false</code>. Master switch.</td></tr>
+    <tr><td><code>No enabled hooks or deploy targets configured for &lt;domain&gt;.</code></td><td>the answer of <em>Deploy now</em></td><td>No enabled global hook, no enabled entry under <code>domain_hooks[&lt;domain&gt;]</code>, and no deploy target.</td></tr>
   </tbody>
 </table>
 
 <h2>Configuring via the API</h2>
 
-<p>
-  The hook config is a single JSON document under{" "}
-  <code>deploy_hooks</code>. To replace it:
-</p>
+<pre><code>{`# Read the current config
+curl https://certmate.local/api/deploy/config \\
+  -H "Authorization: Bearer $TOKEN"
 
-<pre><code>{`# Replace config (full document write — pass the whole deploy_hooks dict)
+# Write it
 curl -X POST https://certmate.local/api/deploy/config \\
   -H "Authorization: Bearer $TOKEN" \\
   -H "Content-Type: application/json" \\
   -d @hooks.json`}</code></pre>
 
 <p>
-  The POST replaces the whole <code>deploy_hooks</code> block; merge
-  client-side if you want to preserve existing entries. The
-  <a href="https://github.com/fabriziosalmi/certmate/blob/main/docs/mcp.md" rel="noopener">MCP server that ships with CertMate</a>
-  surfaces this as the <code>certmate_deploy_certificate</code> tool — but the
-  API is the contract, and it's stable.
+  Each top-level key you send (<code>enabled</code>,{" "}
+  <code>global_hooks</code>, <code>domain_hooks</code>) replaces the stored
+  one; keys you leave out are kept. To add one hook to a list, read the
+  config, add it, and send the whole list back. The{" "}
+  <a href="https://github.com/fabriziosalmi/certmate/blob/main/docs/mcp.md" rel="noopener">MCP server that ships with CertMate</a>{" "}
+  has <code>certmate_deploy_certificate</code>, which runs a domain's
+  hooks; it does not edit this config.
 </p>
 
 </Topic>
